@@ -18,7 +18,6 @@ def patch_codex_settings(text: str) -> str:
             raise ValidationError(f"existing Codex config is invalid TOML: {error}") from error
     sections: dict[str, dict[str, str]] = {
         "agents": {"enabled": "true"},
-        "features": {"multi_agent": "true"},
         "features.multi_agent_v2": {
             "enabled": "true",
             "min_wait_timeout_ms": "300000",
@@ -37,7 +36,7 @@ def patch_codex_settings(text: str) -> str:
     return rendered
 
 
-_SECTION = re.compile(r"^\s*\[([^]]+)]\s*(?:#.*)?$")
+_SECTION = re.compile(r"^\s*\[{1,2}([^]\[]+)\]{1,2}\s*(?:#.*)?$")
 _KEY = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
 
 
@@ -77,6 +76,7 @@ def _patch_section(lines: list[str], section: str, values: dict[str, str]) -> li
 
 
 _LEGACY_OWNED_KEYS: dict[str, set[str]] = {
+    "features": {"multi_agent"},
     "features.multi_agent_v2": {
         "max_concurrent_threads_per_session",
         "hide_spawn_agent_metadata",
@@ -88,7 +88,7 @@ _LEGACY_OWNED_KEYS: dict[str, set[str]] = {
 # Supported [agents] concurrency controls are user-owned, including max_threads.
 _OWNED_KEYS: dict[str, set[str]] = {
     "agents": {"enabled"},
-    "features": {"multi_agent"},
+    "features": _LEGACY_OWNED_KEYS["features"],
     "features.multi_agent_v2": {
         *_LEGACY_OWNED_KEYS["features.multi_agent_v2"],
         "enabled",

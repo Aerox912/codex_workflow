@@ -517,8 +517,8 @@ class PlatformSettingsTests(unittest.TestCase):
         self.assertIn("other = 7", rendered)
         self.assertIn("[agents]", rendered)
         self.assertNotIn("max_concurrent_threads_per_session", rendered)
-        self.assertIn("[features]", rendered)
-        self.assertIn("multi_agent = true", rendered)
+        self.assertNotIn("multi_agent", tomllib.loads(rendered)["features"])
+        self.assertTrue(tomllib.loads(rendered)["agents"]["enabled"])
         self.assertEqual(
             tomllib.loads(rendered)["features"]["multi_agent_v2"],
             {
@@ -547,8 +547,8 @@ class PlatformSettingsTests(unittest.TestCase):
         self.assertNotIn("hide_spawn_agent_metadata", rendered)
         self.assertIn("[agents]", rendered)
         self.assertNotIn("max_concurrent_threads_per_session", rendered)
-        self.assertIn("[features]", rendered)
-        self.assertIn("multi_agent = true", rendered)
+        self.assertNotIn("multi_agent", tomllib.loads(rendered)["features"])
+        self.assertTrue(tomllib.loads(rendered)["agents"]["enabled"])
         self.assertEqual(
             tomllib.loads(rendered)["features"]["multi_agent_v2"],
             {
@@ -560,6 +560,22 @@ class PlatformSettingsTests(unittest.TestCase):
             },
         )
         self.assertEqual(patch_codex_settings(rendered), rendered)
+
+    def test_deprecated_flag_is_removed_without_crossing_tables(self) -> None:
+        for value in ("true", "false"):
+            original = (
+                f"[features]\nmulti_agent = {value} # retired\nmemories = true\n"
+                "[[hooks.example]]\nmulti_agent = false\n"
+                "[agents]\nmax_depth = 3\n"
+            )
+            rendered = patch_codex_settings(original)
+            parsed = tomllib.loads(rendered)
+            self.assertNotIn("multi_agent", parsed["features"])
+            self.assertTrue(parsed["features"]["memories"])
+            self.assertTrue(parsed["features"]["multi_agent_v2"]["enabled"])
+            self.assertFalse(parsed["hooks"]["example"][0]["multi_agent"])
+            self.assertEqual(parsed["agents"], {"enabled": True, "max_depth": 3})
+            self.assertEqual(patch_codex_settings(rendered), rendered)
 
     def test_toml_patch_preserves_user_concurrency_settings(self) -> None:
         original = (
@@ -594,7 +610,7 @@ class PlatformSettingsTests(unittest.TestCase):
         self.assertNotIn("enabled = false", rendered)
         self.assertTrue(tomllib.loads(rendered)["features"]["multi_agent_v2"]["enabled"])
         self.assertIn("[agents]", rendered)
-        self.assertIn("[features]", rendered)
+        self.assertNotIn("multi_agent", tomllib.loads(rendered)["features"])
 
     def test_toml_remove_preserves_unrelated_content(self) -> None:
         original = (
@@ -1604,8 +1620,8 @@ class LifecycleIntegrationTests(unittest.TestCase):
             "[agents]\nenabled = true\nkeep_agent = true",
         )
         config = config.replace(
-            "[features]\nmulti_agent = true",
-            '[features]\nmulti_agent = true\nkeep_feature = "keep"',
+            "[features.multi_agent_v2]",
+            '[features]\nmulti_agent = true\nkeep_feature = "keep"\n[features.multi_agent_v2]',
         )
         self.runtime.config_toml.write_text(
             'model = "keep"\n\n' + config,
