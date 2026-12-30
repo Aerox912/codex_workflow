@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,16 @@ class ReportError(ValueError):
 class Session:
     session_id: str
     path: Path
+    timestamp: datetime
+    parent_id: str | None
+    task_name: str | None
+    role: str | None
+
+
+@dataclass(frozen=True)
+class Thread:
+    session_id: str
+    rollouts: tuple[Session, ...]
     timestamp: datetime
     parent_id: str | None
     task_name: str | None
@@ -130,20 +141,66 @@ def _optional_string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def build_index(sessions_root: Path, warnings: list[str]) -> dict[str, Session]:
+def _rollout_digest(session: Session) -> bytes:
+    digest = hashlib.sha256()
+    try:
+        with session.path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as error:
+        raise ReportError(f"cannot read rollout {session.path}: {error}") from error
+    return digest.digest()
+
+
+def build_index(sessions_root: Path, warnings: list[str]) -> dict[str, Thread]:
     if not sessions_root.is_dir():
         raise ReportError(f"Codex sessions directory is missing: {sessions_root}")
-    result: dict[str, Session] = {}
+    by_thread: dict[str, list[Session]] = defaultdict(list)
+    by_rollout_identity: dict[str, Session] = {}
+    rollout_digests: dict[str, bytes] = {}
     for path in sessions_root.rglob("*.jsonl"):
         if not path.is_file():
             continue
         session = session_from_path(path, warnings)
         if session is None:
             continue
-        previous = result.get(session.session_id)
-        if previous is not None and previous.path != session.path:
-            raise ReportError(f"duplicate rollout session ID: {session.session_id}")
-        result[session.session_id] = session
+        rollout_identity = path.name.casefold()
+        previous = by_rollout_identity.get(rollout_identity)
+        if previous is not None:
+            previous_digest = rollout_digests.get(rollout_identity)
+            if previous_digest is None:
+                previous_digest = _rollout_digest(previous)
+                rollout_digests[rollout_identity] = previous_digest
+            if previous_digest != _rollout_digest(session):
+                raise ReportError(
+                    f"conflicting copies of rollout identity: {path.name}"
+                )
+            continue
+        by_rollout_identity[rollout_identity] = session
+        by_thread[session.session_id].append(session)
+
+    result: dict[str, Thread] = {}
+    for session_id, rollouts in by_thread.items():
+        first = rollouts[0]
+        if any(
+            (rollout.parent_id, rollout.task_name, rollout.role)
+            != (first.parent_id, first.task_name, first.role)
+            for rollout in rollouts[1:]
+        ):
+            raise ReportError(
+                f"conflicting parent or task metadata across rollouts for {session_id}"
+            )
+        ordered = tuple(
+            sorted(rollouts, key=lambda rollout: (rollout.timestamp, rollout.path.name))
+        )
+        result[session_id] = Thread(
+            session_id=session_id,
+            rollouts=ordered,
+            timestamp=min(rollout.timestamp for rollout in ordered),
+            parent_id=first.parent_id,
+            task_name=first.task_name,
+            role=first.role,
+        )
     return result
 
 
@@ -178,15 +235,16 @@ def record_time(record: dict[str, Any], *, path: Path) -> datetime:
 
 
 def find_boundary(
-    root: Session, deployment_id: str, warnings: list[str]
+    root: Thread, deployment_id: str, warnings: list[str]
 ) -> datetime:
     marker = f"{MARKER_PREFIX} {deployment_id}"
     marker_pattern = re.compile(re.escape(marker) + r"(?![a-z0-9_-])")
     marker_times: list[datetime] = []
-    for record in iter_jsonl(root.path, warnings):
-        texts = message_texts(record, roles=frozenset({"assistant"}))
-        if any(marker_pattern.search(text) for text in texts):
-            marker_times.append(record_time(record, path=root.path))
+    for rollout in root.rollouts:
+        for record in iter_jsonl(rollout.path, warnings):
+            texts = message_texts(record, roles=frozenset({"assistant"}))
+            if any(marker_pattern.search(text) for text in texts):
+                marker_times.append(record_time(record, path=rollout.path))
     if not marker_times:
         raise ReportError(
             f"deployment marker {marker!r} was not found in the main-agent rollout"
@@ -194,23 +252,24 @@ def find_boundary(
     marker_time = min(marker_times)
 
     candidates: list[datetime] = []
-    for record in iter_jsonl(root.path, warnings):
-        timestamp = record_time(record, path=root.path)
-        if timestamp > marker_time:
-            continue
-        if tuple(user_texts(record)):
-            candidates.append(timestamp)
+    for rollout in root.rollouts:
+        for record in iter_jsonl(rollout.path, warnings):
+            timestamp = record_time(record, path=rollout.path)
+            if timestamp > marker_time:
+                continue
+            if tuple(user_texts(record)):
+                candidates.append(timestamp)
     if not candidates:
         raise ReportError("no main-agent user turn precedes the deployment marker")
     return max(candidates)
 
 
-def descendants(root_id: str, index: dict[str, Session]) -> list[Session]:
-    by_parent: dict[str, list[Session]] = defaultdict(list)
-    for session in index.values():
-        if session.parent_id is not None:
-            by_parent[session.parent_id].append(session)
-    result: list[Session] = []
+def descendants(root_id: str, index: dict[str, Thread]) -> list[Thread]:
+    by_parent: dict[str, list[Thread]] = defaultdict(list)
+    for thread in index.values():
+        if thread.parent_id is not None:
+            by_parent[thread.parent_id].append(thread)
+    result: list[Thread] = []
     queue = deque([root_id])
     seen = {root_id}
     while queue:
@@ -280,9 +339,21 @@ def aggregate_session(
     return total
 
 
+def aggregate_thread(
+    thread: Thread,
+    start: datetime,
+    end: datetime,
+    warnings: list[str],
+) -> Usage:
+    total = Usage()
+    for rollout in thread.rollouts:
+        total.add(aggregate_session(rollout, start, end, warnings))
+    return total
+
+
 def compile_rows(
-    root: Session,
-    index: dict[str, Session],
+    root: Thread,
+    index: dict[str, Thread],
     start: datetime,
     end: datetime,
     warnings: list[str],
@@ -292,8 +363,12 @@ def compile_rows(
     first_activity: dict[str, datetime] = {}
 
     for child in descendants(root.session_id, index):
-        usage = aggregate_session(child, start, end, warnings)
-        spawned_in_window = start <= child.timestamp <= end
+        if (child.role or "").strip().casefold() == "guardian":
+            continue
+        usage = aggregate_thread(child, start, end, warnings)
+        spawned_in_window = any(
+            start <= rollout.timestamp <= end for rollout in child.rollouts
+        )
         if not spawned_in_window and usage.rollouts == 0:
             continue
         role = child.role or "unclassified"
@@ -308,7 +383,7 @@ def compile_rows(
         for role, usage in grouped_usage.items()
     ]
     rows.sort(key=lambda row: (row.first_activity, row.agent))
-    rows.append(Row("main agent", 1, aggregate_session(root, start, end, warnings), start))
+    rows.append(Row("main agent", 1, aggregate_thread(root, start, end, warnings), start))
     return rows
 
 
@@ -333,7 +408,7 @@ def markdown(rows: list[Row]) -> str:
 
 def json_output(
     deployment_id: str,
-    root: Session,
+    root: Thread,
     start: datetime,
     end: datetime,
     rows: list[Row],
